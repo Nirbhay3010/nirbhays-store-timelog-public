@@ -1,0 +1,10 @@
+{
+  "session_id": "6f1c2a9e-sess-a",
+  "transcript_path": "/tmp/t.jsonl",
+  "cwd": "__CWD__",
+  "scratchpad_dir": "/tmp/scratchpad",
+  "prompt_id": "5b0f3a8e-prompt-2",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "Review the new screenshots for UI-2670 and report anything odd."
+}

@@ -1,0 +1,8 @@
+{
+  "session_id": "6f1c2a9e-sess-a",
+  "transcript_path": "/tmp/t.jsonl",
+  "cwd": "__CWD__",
+  "permission_mode": "default",
+  "hook_event_name": "Notification",
+  "message": "Claude needs your permission"
+}

@@ -1,0 +1,15 @@
+{
+  "session_id": "6f1c2a9e-sess-a",
+  "transcript_path": "/tmp/t.jsonl",
+  "cwd": "__CWD__",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "ls"
+  },
+  "tool_response": {
+    "stdout": ""
+  },
+  "tool_use_id": "toolu_1"
+}

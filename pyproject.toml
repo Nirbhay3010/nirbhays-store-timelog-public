@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "timelog"
+version = "0.1.0"
+description = "Keep your time tracker on the work you do with a coding agent."
+requires-python = ">=3.9"
+
+[project.scripts]
+timelog = "timelog.cli:main"
+
+[tool.setuptools]
+packages = ["timelog", "timelog.agents", "timelog.trackers"]

@@ -1,0 +1,17 @@
+{
+  "session_id": "6f1c2a9e-sess-a",
+  "transcript_path": "/tmp/t.jsonl",
+  "cwd": "__CWD__",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "CronCreate",
+  "tool_input": {
+    "cron": "7 */2 * * *",
+    "prompt": "Review the new screenshots for UI-2670 and report anything odd.",
+    "recurring": true
+  },
+  "tool_response": {
+    "id": "cron_1"
+  },
+  "tool_use_id": "toolu_2"
+}

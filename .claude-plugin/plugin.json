@@ -1,0 +1,6 @@
+{
+  "name": "timelog",
+  "description": "Keeps your time tracker (Hubstaff first) on the ticket you are working on with the agent: starts and switches from your prompts, stops when you go idle.",
+  "author": { "name": "Nirbhay" },
+  "keywords": ["time tracking", "hubstaff", "timesheet"]
+}
