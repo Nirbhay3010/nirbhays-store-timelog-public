@@ -37,6 +37,12 @@ def _parser() -> argparse.ArgumentParser:
     sw.add_argument("--project")
     sw.add_argument("--task")
     sub.add_parser("stop", help="stop the timer")
+    lg = sub.add_parser("log", help="turn logging off or on for the chat you typed in last, a folder, or today")
+    lg.add_argument("state", choices=("on", "off"))
+    lg.add_argument("--folder", nargs="?", const=".", default=None, help="this folder for good (default: the current one)")
+    lg.add_argument("--remote", nargs="?", const=True, default=None, metavar="OWNER[/REPO]",
+                    help="every repo of a git owner for good (default: this repo's owner)")
+    lg.add_argument("--today", action="store_true", help="everything, for the rest of today")
     m = sub.add_parser("map", help="map a folder, or every repo of a git owner, to a project")
     m.add_argument("--project", required=True)
     m.add_argument("--folder", default=None, help="default: the current folder")
@@ -145,6 +151,10 @@ def _run(home: Path, args: argparse.Namespace) -> int:
                          by_person=_from_person()))
     elif args.cmd == "stop":
         print(svc.stop(by_person=_from_person(), cwd=os.getcwd()))
+    elif args.cmd == "log":
+        scope = "today" if args.today else "folder" if args.folder or args.remote else "chat"
+        print(svc.set_logging(args.state == "on", scope, args.folder, args.remote, cwd=os.getcwd(),
+                              by_person=_from_person()))
     elif args.cmd == "map":
         print(svc.map_folder(args.project, args.folder, args.prefixes.split(","), args.default_task, args.remote))
     elif args.cmd == "projects":
@@ -171,6 +181,8 @@ def _format_status(st: dict) -> str:
     lines = [f"Timer: {st.get('timer') or st.get('timer_error')}"]
     if st.get("started_by_timelog"):
         lines.append(f"Started by timelog; stops in about {st.get('stops_in_minutes')} min without activity.")
+    if st.get("waiting_for_tracker"):
+        lines.append("Waiting for the tracker's app; the timer starts once it's ready.")
     if st.get("hands_off"):
         lines.append("Hands off: the timer was started or changed by hand. Name a ticket in a prompt or run "
                      "`timelog switch` to hand it back.")
@@ -183,6 +195,10 @@ def _format_status(st: dict) -> str:
     if w.get("pinned"):
         lines.append("Pinned by switch: " + ", ".join(
             f"{k} {v if isinstance(v, str) else ' + '.join(v)}" for k, v in w["pinned"].items()))
+    if st["chats_not_logged"]:
+        lines.append("Chats not logged: " + ", ".join(st["chats_not_logged"]))
+    if st["personal"]:
+        lines.append("Personal, never logged: " + ", ".join(st["personal"]))
     every = st["mappings"] + st["remotes"]
     lines.append("Mappings:" if every else "Mappings: none. Add one with `timelog map --project NAME`.")
     for m in every:

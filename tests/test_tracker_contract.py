@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
+import time
 import unittest
 from unittest import mock
 
 from timelog.model import Target, Task
-from timelog.trackers import Tracker, TrackerError, Unsupported, build_tracker
+from timelog.trackers import NotRunning, Tracker, TrackerError, Unreachable, Unsupported, build_tracker
 from timelog.trackers.fake import FakeTracker
 from timelog.trackers.focus import FocusKeeper
 from timelog.trackers.hubstaff import BUNDLE_ID, HubstaffTracker
@@ -165,10 +167,51 @@ class HubstaffTrackerContract(TrackerContract, HomeCase):
         data = json.loads(self.state_path.read_text())
         data["down"] = True
         self.state_path.write_text(json.dumps(data))
-        with self.assertRaises(TrackerError) as ctx:
+        with self.assertRaises(NotRunning) as ctx:
             self.make_tracker().status()
         self.assertIn("not running", str(ctx.exception))
         self.assertNotIn("objc", str(ctx.exception))
+
+    def test_the_error_the_real_app_gives_when_closed_is_recognised(self):
+        said = "Error executing command: Application not running while executing IPC command."
+        done = subprocess.CompletedProcess([], 1, "", said)
+        with mock.patch("subprocess.run", return_value=done), self.assertRaises(NotRunning):
+            self.make_tracker().status()
+
+    def test_a_status_that_fails_may_work_later_but_a_bad_task_will_not(self):
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", "Not logged in")):
+            for call, kind in ((lambda t: t.status(), Unreachable), (lambda t: t.start(FILTERS), TrackerError)):
+                with self.assertRaises(TrackerError) as ctx:
+                    call(self.make_tracker())
+                self.assertIs(type(ctx.exception), kind)
+
+    def test_open_starts_the_closed_app_through_its_cli(self):
+        data = json.loads(self.state_path.read_text())
+        data["down"] = True
+        self.state_path.write_text(json.dumps(data))
+        t = self.make_tracker()
+        t.open()
+        for _ in range(50):
+            try:
+                self.assertFalse(t.status().tracking)
+                return
+            except TrackerError:
+                time.sleep(0.1)
+        self.fail("the app was never opened")
+
+    def test_open_on_macos_goes_through_the_system_and_stays_in_the_background(self):
+        t = HubstaffTracker(cli="/Applications/Hubstaff.app/Contents/MacOS/HubstaffCLI", focus=self.spy_focus())
+        with mock.patch("subprocess.Popen") as popen:
+            self.assertEqual(t.open(), "com.microsoft.VSCode")
+        self.assertEqual(popen.call_args[0][0], ["open", "-g", "/Applications/Hubstaff.app"])
+        self.assertTrue(popen.call_args[1]["start_new_session"])
+
+    def test_open_can_be_turned_off(self):
+        options = {"cli": str(FAKE_HUBSTAFF), "open": False}
+        t = build_tracker({"tracker": "hubstaff", "trackers": {"hubstaff": options}}, self.home)
+        with mock.patch("subprocess.Popen") as popen, self.assertRaisesRegex(Unsupported, "trackers.hubstaff.open"):
+            t.open()
+        self.assertEqual(popen.call_count, 0)
 
     def test_status_without_a_tracking_flag_is_an_error_not_a_stopped_timer(self):
         data = json.loads(self.state_path.read_text())

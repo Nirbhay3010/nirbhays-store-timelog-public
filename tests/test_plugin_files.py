@@ -22,7 +22,7 @@ class PluginFilesTest(unittest.TestCase):
 
     def test_every_hook_runs_the_bundled_entry_script(self):
         hooks = load(PLUGIN / "hooks" / "hooks.json")["hooks"]
-        self.assertEqual(sorted(hooks), ["PostToolUse", "SessionEnd", "SessionStart", "Stop", "UserPromptSubmit"])
+        self.assertEqual(sorted(hooks), ["PostToolUse", "PreToolUse", "SessionEnd", "SessionStart", "Stop", "UserPromptSubmit"])
         for event, groups in hooks.items():
             for group in groups:
                 for hook in group["hooks"]:
@@ -33,7 +33,11 @@ class PluginFilesTest(unittest.TestCase):
                     background = event in ("PostToolUse", "SessionStart")
                     self.assertEqual(hook.get("async", False), background, event)
                     # A blocking hook needs room for status + start on a slow app (5 s each) plus the state lock (8 s).
-                    self.assertGreaterEqual(hook["timeout"], 10 if background or event == "Stop" else 30, event)
+                    self.assertGreaterEqual(hook["timeout"], 10 if background or event in ("Stop", "PreToolUse") else 30, event)
+
+    def test_only_set_logging_says_which_session_calls_it(self):
+        groups = load(PLUGIN / "hooks" / "hooks.json")["hooks"]["PreToolUse"]
+        self.assertEqual([g["matcher"] for g in groups], ["mcp__plugin_timelog_timelog__set_logging"])
 
     def test_mcp_server_entry(self):
         server = load(PLUGIN / ".mcp.json")["mcpServers"]["timelog"]

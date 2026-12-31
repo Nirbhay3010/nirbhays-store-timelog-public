@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import IO, Optional
 
 from . import __version__, rules
-from .service import DESCRIPTION_MAX, Service
+from .service import DESCRIPTION_MAX, SCOPES, Service
 from .trackers import TrackerError
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -25,7 +25,9 @@ INSTRUCTIONS = (
     "timelog asks which project gets the time. Call `create_task` when status or a notice says a ticket has no "
     "task, passing the ticket's real title. Call `describe` when timelog asks for a shared task's description. Call "
     "`map_folder` when the person asks, or after they confirm the project for an unmapped folder; call `stop` only "
-    "when the person asks."
+    "when the person asks. The person decides what is logged: when they say this work is personal or not to be "
+    "logged, call `set_logging` with `on: false` before you go on, and `on: true` when they want it logged again. If "
+    "the work looks personal and they haven't said, ask once."
 )
 
 _OBJ = {"type": "object", "additionalProperties": False}
@@ -46,6 +48,13 @@ TOOLS = [
          "required": ["description"]}},
     {"name": "stop", "description": "Stop the timer timelog started (never one the person set). Use only when the person asks.",
      "inputSchema": {**_OBJ, "properties": {}}},
+    {"name": "set_logging", "description": "Turn time logging off or on when the person says so ('this is personal', 'don't log this', 'log this again'). Off, the work can't start the timer or open the tracker's app, and a timer running for it stops or moves to the other work in progress. `scope` is what they mean: `chat` (default) this chat until they ask again; `folder` a folder for good, or with `remote` every repo of its git owner, so timelog never tracks it or asks about it; `today` everything for the rest of today. On starts the timer for this chat again, opening the tracker's app if it is closed.",
+     "inputSchema": {**_OBJ, "properties": {
+         "on": {"type": "boolean", "description": "Whether to log the work"},
+         "scope": {"type": "string", "enum": list(SCOPES)},
+         "folder": {"type": "string", "description": "With scope folder: the folder (default: this repo)"},
+         "remote": {"type": "boolean", "description": "With scope folder: every repo of the git owner of that folder's repo"}},
+         "required": ["on"]}},
     {"name": "projects", "description": "List the tracker's projects.",
      "inputSchema": {**_OBJ, "properties": {}}},
     {"name": "tasks", "description": "List a project's tasks, optionally only those containing `query` (e.g. a ticket ID).",
@@ -90,6 +99,11 @@ def _call(home: Path, name: str, args: dict) -> str:
         return svc.describe(args["description"], cwd=cwd)
     if name == "stop":
         return svc.stop(by_person=False, cwd=cwd)
+    if name == "set_logging":
+        if not isinstance(args.get("on"), bool) or not isinstance(args.get("remote") or False, bool):
+            raise ValueError("'on' and 'remote' must be true or false")
+        return svc.set_logging(args["on"], args.get("scope") or "chat", args.get("folder"), args.get("remote") or None,
+                               cwd=cwd)
     if name == "projects":
         return "\n".join(f"{p.name} (id {p.id}{', needs a task' if p.requires_task else ''})" for p in svc.projects())
     if name == "tasks":

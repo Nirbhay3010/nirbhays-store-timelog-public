@@ -10,6 +10,11 @@ with open(path) as f:
 sys.stderr.write("objc[1]: Class NSAlertAction is implemented in both (noise the real binary prints)\n")
 
 args = sys.argv[1:]
+if args[:1] == ["--autostart"]:
+    args = args[1:]
+    state["down"] = False
+    with open(path, "w") as f:
+        json.dump(state, f)
 if state.get("down") or len(args) < 2 or args[0] != "send":
     sys.stderr.write("Application is not running\n")
     sys.exit(3)

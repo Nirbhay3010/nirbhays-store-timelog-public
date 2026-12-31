@@ -9,7 +9,7 @@ from ..model import ACTIVITY, END, PROMPT, Event, Reply
 from .base import AgentAdapter
 
 ACTIVITY_HOOKS = {
-    "PostToolUse", "PostToolUseFailure", "PostToolBatch", "Stop", "SubagentStop",
+    "PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch", "Stop", "SubagentStop",
     "SessionStart", "PreCompact",
 }
 # Claude Code also submits these as prompts: background task results, subagents' and other sessions' messages and
@@ -136,6 +136,7 @@ class ClaudeCodeAdapter(AgentAdapter):
             # A Stop that follows our own block must not block again.
             turn_end=hook == "Stop" and not payload.get("stop_hook_active"),
             waiting=hook == "Stop" or (hook == "SessionStart" and payload.get("source") in ("startup", "resume", "clear")),
+            asking=hook == "PreToolUse" and str(payload.get("tool_name")).endswith("__set_logging"),
             touched=tuple(changed_paths(payload.get("tool_name"), payload.get("tool_input"), cwd))
             if hook == "PostToolUse" else (),
             scheduled=_scheduled(payload) if hook == "PostToolUse" else "",

@@ -45,7 +45,7 @@ class McpTest(HomeCase):
         self.assertIn("timelog", init["result"]["instructions"])
         self.assertIsNone(self.send("notifications/initialized", notify=True))
         names = [t["name"] for t in self.send("tools/list")["result"]["tools"]]
-        self.assertEqual(names, ["status", "switch", "describe", "stop", "projects", "tasks", "create_task", "map_folder", "today"])
+        self.assertEqual(names, ["status", "switch", "describe", "stop", "set_logging", "projects", "tasks", "create_task", "map_folder", "today"])
         self.assertEqual(self.send("ping")["result"], {})
 
     def test_status_and_lists(self):

@@ -44,6 +44,14 @@ class ClaudeCodeTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         return tmp
 
+    def test_only_a_call_about_to_set_logging_is_asking(self):
+        call = dict(fixture("post_tool_use.json"), hook_event_name="PreToolUse",
+                    tool_name="mcp__plugin_timelog_timelog__set_logging", tool_input={"on": False})
+        ev = self.adapter.parse(call, 0)
+        self.assertEqual((ev.kind, ev.asking), (ACTIVITY, True))
+        self.assertFalse(self.adapter.parse(dict(call, hook_event_name="PostToolUse"), 0).asking)
+        self.assertFalse(self.adapter.parse(dict(call, tool_name="Bash"), 0).asking)
+
     def test_a_scheduling_tool_call_carries_the_key_of_the_prompt_it_scheduled(self):
         cron = fixture("post_tool_use_cron_create.json")
         key = prompt_key(cron["tool_input"]["prompt"])

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
@@ -10,11 +11,16 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 from . import clock, config, rules
 from .model import ACTIVITY, END, PROMPT, Event, Mapping, Project, Reply, Target, Task, TimerStatus, Work
 from .store import ActionLog, State
-from .trackers import Tracker, TrackerError, build_tracker
+from .trackers import NotRunning, Tracker, TrackerError, Unreachable, build_tracker
 
 CACHE_SECONDS = 600
 RECHECK_SECONDS = 60
 SESSION_TTL = 24 * 3600
+OFF_TTL = 30 * SESSION_TTL  # a chat the person said not to log stays that way when it is resumed days later
+OPENING_SECONDS = 90  # how long an app timelog opened may take to get ready before the person is told
+OPENING_STEP = 2
+REOPEN_SECONDS = 3600  # closed again this soon after timelog opened it, the app stays closed
+CALLER_SECONDS = 600  # the person may take a while to allow the call
 REASONS = {
     "idle": "no activity for {idle} min",
     "unattended": "no prompt from you for {unattended} min",
@@ -22,7 +28,9 @@ REASONS = {
 }
 HANDS_OFF = ("timelog: the timer is on something set by hand, so timelog leaves it alone until you name a ticket "
              "in a prompt or run `timelog switch`. If you stop it, it stays off today until you start it again.")
-PAUSED = ("timelog: you stopped the timer (or {tracker} did), so timelog keeps it off today until you start it again: "
+STOPPED = "you stopped the timer (or {tracker} did)"
+CLOSED_AGAIN = "{tracker} was closed again after timelog opened it"
+PAUSED = ("timelog: {why}, so timelog keeps it off today until you start it again: "
           "ask the agent to start the timer, run `timelog switch` in your own terminal, or start it in {tracker}.")
 PAUSED_AGENT = ("timelog: the person stopped the timer, so no time is tracked and timelog won't start it today. Don't "
                 "call `switch` for the work's tickets or project. Only if the person asks to start the timer, call "
@@ -45,13 +53,22 @@ NOT_STARTED = {
 }
 
 
+NOT_LOGGED = ("Not {doing}: the person said not to log this chat's work, or marked its folder personal. Only if they ask "
+              "to log it, call the timelog `set_logging` tool with `on: true`.")
+SCOPES = ("chat", "folder", "today")
 DESCRIPTION_MAX = 60
 UNMAPPED_AGENT = (
     "timelog: {folder} isn't mapped to a {tracker} project, so no time is tracked for work in it. Call the timelog "
     "`projects` tool and read that repo's git remote and README. If one of those projects fits, ask the person once "
-    "whether to track {folder} there, naming the project exactly as `projects` lists it; if none fits or they say "
-    "no, drop it. If yes, call `map_folder` with `folder` set to {folder}, that project and the ticket prefixes used "
-    "there; pass `remote: true` to cover every clone and worktree of that repo's owner."
+    "whether to track {folder} there, naming the project exactly as `projects` lists it; if none fits, drop it. If "
+    "yes, call `map_folder` with `folder` set to {folder}, that project and the ticket prefixes used there; pass "
+    "`remote: true` to cover every clone and worktree of that repo's owner. If they say no or that it's personal, call "
+    "`set_logging` with `on: false`, `scope: \"folder\"` and that `folder`, so timelog never tracks it or asks again."
+)
+PERSONAL_WORK = (
+    "timelog: files changed in {folder}, which the person marked personal, while this chat's time is logged. If the "
+    "chat has moved to that personal work, call the timelog `set_logging` tool with `on: false`; if it was only in "
+    "passing, do nothing."
 )
 ASK_PROJECT = (
     "timelog: the person has work in progress in more than one {tracker} project: {listing}. A {tracker} task "
@@ -169,6 +186,7 @@ class Service:
         tracker: Optional[Tracker] = None,
         now: Callable[[], float] = clock.now,
         spawn_watchdog: Optional[Callable[[], None]] = None,
+        notify: Optional[Callable[[str], None]] = None,
     ):
         self.home = home
         self.cfg = config.load(home)
@@ -179,6 +197,9 @@ class Service:
         self.scheduled = State(home, "scheduled")
         self.log = ActionLog(home, now)
         self.spawn_watchdog = spawn_watchdog or self._spawn_watchdog
+        self.notify = notify
+        self._caller: Optional[str] = None  # the session a set_logging call is about, when that is known
+        self._unreached: Optional[Unreachable] = None  # why pointing the timer failed, when trying again may work
         self._need_task: Optional[Tuple[Project, str]] = None
         self._handing = False  # a hand-over to another project waits on the shared task being created
         self._quiet = False
@@ -280,7 +301,8 @@ class Service:
 
     def _handle(self, st: dict, ev: Event, found: Found) -> Reply:
         sessions = st.setdefault("sessions", {})
-        for key in [k for k, s in sessions.items() if ev.ts - s.get("last_activity", 0) > SESSION_TTL]:
+        for key in [k for k, s in sessions.items()
+                    if ev.ts - s.get("last_activity", 0) > (OFF_TTL if s.get("off") else SESSION_TTL)]:
             del sessions[key]
         s = sessions.setdefault(ev.key, {})
         if s.get("ended") and ev.kind == ACTIVITY:
@@ -311,7 +333,9 @@ class Service:
             return Reply(self._stop_owned(st, reason, seen=False))
         s.pop("ended", None)
         if ev.kind == ACTIVITY:
-            if st.get("owned"):
+            if ev.asking:
+                st["caller"] = {"session": ev.key, "at": ev.ts}
+            if self._watched(st):
                 self.spawn_watchdog()
             if ev.turn_end and not ev.automated:
                 due = self._comments_due(st, s)
@@ -338,7 +362,7 @@ class Service:
         if not (owned.get("stop_failed") or (owned.get("previous") or {}).get("stop_failed")):
             return []
         try:
-            self._reconcile(st, status if status is not None else self.tracker.status())
+            self._reconcile(st, status if status is not None else self._status(st))
         except TrackerError:
             pass
         owned = st.get("owned") or {}
@@ -353,19 +377,22 @@ class Service:
         last_person = st.get("last_person")
         s["last_prompt"] = ev.ts
         s.pop("waiting_since", None)
-        st["last_person"] = ev.ts
-        st["focus"] = ev.key
         home = config.find_mapping(self.cfg, ev.cwd)
         own = home.folder if home else config.normalize(ev.cwd)
         if s.get("area") != own:
-            s.update(area=own, ticket=None, tickets=None, ticket_from=None, pin=None, project=None, worked=None,
-                     stash=None)
+            self._forget_work(s)
+            s["area"] = own
+        if s.get("off"):
+            return Reply()
+        st["last_person"] = ev.ts
+        st["focus"] = ev.key
         s["home_project"] = home.project if home else None
         pin = s.get("pin")
         mapping = home if pin else self._pick_project(s, ev.text, home)
         where = self._work_folder(s, default=ev.cwd)
         area = self._area(where)
-        asks = self._ask_to_map(st, s.pop("unmapped_work", None))
+        elsewhere = s.pop("unmapped_work", None)
+        asks = self._ask_to_map(st, elsewhere)
         if mapping is None and not (pin and pin.get("project")):
             # Work here is untracked, and the timer stays with its own project's sessions.
             if st.get("owned") or st.get("hands_off"):
@@ -374,6 +401,8 @@ class Service:
                 except TrackerError:
                     pass
             reply = Reply()
+            if config.is_personal(self.cfg, ev.cwd):
+                return Reply(agent=asks)
             if not s.get("unmapped_noticed"):
                 s["unmapped_noticed"] = True
                 reply.person.append(
@@ -382,6 +411,7 @@ class Service:
                 )
             reply.agent += self._ask_to_map(st, area) + asks
             return reply
+        asks += self._personal_work(s, elsewhere)
         found = rules.tickets_in(ev.text, mapping.ticket_prefixes if mapping else ())
         if found:
             current = _session_tickets(s)
@@ -430,9 +460,18 @@ class Service:
         held = self._held_for_choice(st, where.project)
         if held is not None:
             return held
+        self._unreached = None
         if s.get("pin"):
-            return Reply(self._point_pinned(st, s, where, take_over=take_over)[0])
-        return self._point_focus(st, s, where, take_over)
+            reply = Reply(self._point_pinned(st, s, where, take_over=take_over)[0])
+        else:
+            reply = self._point_focus(st, s, where, take_over)
+        if self._unreached is None:
+            return reply
+        st["wanted"] = {"session": st["focus"], "since": self.now()}
+        if isinstance(self._unreached, NotRunning):
+            reply = Reply(self._open_app(st))
+        self.spawn_watchdog()
+        return reply
 
     def _point_focus(self, st: dict, s: dict, mapping: Mapping, take_over: bool) -> Reply:
         """Point the timer at the tickets in progress in the focus session's project."""
@@ -746,7 +785,7 @@ class Service:
         """Due comments this session's agent should post: tickets it worked on, in any project, or any ticket in its
         project whose sessions are all gone. Each is handed out once, and not while the timer covers it again."""
         due = st.get("comments_due") or {}
-        if not due:
+        if not due or s.get("off"):
             return {}
         here = (s.get("project") or "").lower()
         alive = [x for x in (st.get("sessions") or {}).values() if not x.get("ended")]
@@ -806,6 +845,7 @@ class Service:
             return refused
         if len(named) > 1 and task:
             return "Pass several tickets or a task, not both."
+        self._open_for_switch(cwd or os.getcwd(), by_person, resume)
         with self.state.update() as st:
             if by_person or resume:
                 try:
@@ -814,12 +854,16 @@ class Service:
                     self._settle(st)
                 except TrackerError:
                     pass
-            if self._paused(st):
+            here = cwd or os.getcwd()
+            acting = (st.get("sessions") or {}).get(self._acting_session(st, here, by_person) or "") or {}
+            if self._paused(st) or acting.get("off"):
                 if not by_person:
-                    refusal = self._agent_refusal(st, cwd or os.getcwd(), "switching") if resume else PAUSED_REFUSAL
+                    refused = PAUSED_REFUSAL if self._paused(st) else NOT_LOGGED.format(doing="switching")
+                    refusal = self._agent_refusal(st, here, "switching", asked=True) if resume else refused
                     if refusal:
                         return refusal
-                st.pop("paused")
+                st.pop("paused", None)
+                acting.pop("off", None)
         explicit = bool(named or project or task)
         if project and not named and not task:
             answer = self.choose(project, cwd, by_person)
@@ -850,7 +894,7 @@ class Service:
                 if focus and not project and config.find_mapping(self.cfg, where) is None:
                     where = self._work_folder(focus)
             else:
-                refusal = self._agent_refusal(st, where, "switching")
+                refusal = self._agent_refusal(st, where, "switching", asked=resume)
                 if refusal:
                     return Reply([refusal])
                 if named and not project:
@@ -872,6 +916,10 @@ class Service:
                 except TrackerError:
                     pass  # _target reports the unknown project
             mapping = Mapping(where, to_project) if to_project else config.find_mapping(self.cfg, where)
+            if mapping is None and config.is_personal(self.cfg, where):
+                return Reply([f"{where} is marked personal. If the person wants it logged from now on, call "
+                              "`set_logging` with `on: true` and `scope: \"folder\"`; for this chat only, call `switch` "
+                              "with a project and `resume: true`."])
             if mapping is None:
                 return Reply([f"{where} isn't mapped to a project. Pass a project, or map the folder first."])
             for t in chosen:
@@ -917,20 +965,26 @@ class Service:
     def stop(self, by_person: bool = True, cwd: Optional[str] = None) -> str:
         with self.state.update() as st:
             if not by_person:
-                refusal = self._agent_refusal(st, cwd or os.getcwd(), "stopping")
+                refusal = self._agent_refusal(st, cwd or os.getcwd(), "stopping", asked=True)
                 if refusal:
                     return refusal
                 self._count_stop(st)
+                waiting = bool(st.pop("wanted", None))
                 stopped = self._stop_owned(st, "asked by the agent", once=False)
-                if stopped and not st.get("owned"):
-                    self._pause(st)
-                return " ".join(stopped) or NOT_OWNED
-            status = self.tracker.status()
+                if (stopped or waiting) and not st.get("owned"):
+                    self._pause(st, known=True)
+                return " ".join(stopped) or ("The timer won't start." if waiting else NOT_OWNED)
+            try:
+                status = self._status(st)
+            except NotRunning as e:
+                self._count_stop(st)
+                self._pause(st, known=True)
+                return f"{e} The timer stays off today."
             notice = self._failed_stop(st, status)
             owned = st.pop("owned", None)
             st.pop("hands_off", None)
             self._count_stop(st)
-            self._pause(st)
+            self._pause(st, known=True)
             if not status.tracking:
                 return " ".join(notice + ["The timer isn't running."])
             self.tracker.stop()
@@ -939,23 +993,145 @@ class Service:
             self.log.add("stop", label=status.label, reason="asked", owned=bool(owned))
             return " ".join(notice + [f"Stopped {status.label}."])
 
+    def set_logging(self, on: bool, scope: str = "chat", folder: Optional[str] = None, remote=None,
+                    cwd: Optional[str] = None, by_person: bool = False) -> str:
+        """Do what the person said about logging: this chat, a folder (or with remote a git owner or owner/repo) for
+        good, or everything for the rest of today."""
+        if scope not in SCOPES:
+            raise TrackerError(f"'{scope}' isn't one of {', '.join(SCOPES)}.")
+        where = cwd or os.getcwd()
+        if remote:
+            scope, remote = "folder", self._remote_named(remote, folder or where)
+        elif scope == "folder":
+            folder = config.normalize(folder or rules.git_toplevel(where) or where)
+        with self.state.update() as st:
+            caller = st.pop("caller", None) or {}
+            if by_person:
+                chats = st.get("sessions") or {}
+                self._caller = max(chats, key=lambda k: chats[k].get("last_prompt") or 0, default=None)
+            elif self.now() - caller.get("at", 0) < CALLER_SECONDS:
+                self._caller = caller["session"]
+        what = f"the repos of {remote}" if remote else folder if scope == "folder" else "this chat"
+
+        def off(st: dict) -> Reply:
+            sessions = st.get("sessions") or {}
+            s = sessions.get(self._acting_session(st, where, by_person) or "")
+            if not by_person:
+                refusal = self._unattended(s, "changing what is logged")
+                if refusal:
+                    return Reply([refusal])
+            if scope == "today":
+                self._count_stop(st)
+                msgs = self._stop_owned(st, "the person said not to log today", once=False)
+                if st.get("owned"):
+                    return Reply(msgs)
+                self._pause(st, known=True)
+                return Reply(msgs + ["timelog logs nothing for the rest of today unless the person asks."]
+                             + self._still_running())
+            if scope == "folder":
+                self._save_personal(config.mark_personal, folder, remote)
+                gone = [x for x in sessions.values()
+                        if any(config.is_personal(self.cfg, f) for f in (x.get("area"), x.get("cwd")) if f)]
+            elif s is None:
+                return Reply(["No chat to stop logging: the person hasn't prompted one yet."])
+            else:
+                gone = [s]
+            owned = st.get("owned") or {}
+            mine = any(self._in_project(x, owned.get("project")) for x in gone if not x.get("ended"))
+            if any(self._in_project(x, self._wanted_project(st)) for x in gone):
+                st.pop("wanted", None)
+            for x in gone:
+                if scope == "folder":
+                    self._forget_work(x)
+                else:
+                    x["off"] = True
+                    if sessions.get(st.get("focus") or "") is x:
+                        st.pop("focus")
+            forever = " and timelog won't ask about it" if scope == "folder" else " until the person asks to log it"
+            reply = Reply([f"Work in {what} isn't logged{forever}."])
+            return reply.add(self._move_on(st) if mine else Reply(self._still_running()))
+
+        if not on:
+            return " ".join(self._run(off, lambda st: self._followed(st)).person)
+        if scope == "folder":
+            with self.state.update() as st:
+                s = (st.get("sessions") or {}).get(self._acting_session(st, where, by_person) or "")
+                refusal = None if by_person else self._unattended(s, "changing what is logged")
+                if refusal:
+                    return refusal
+                self._save_personal(config.unmark_personal, folder, remote)
+            if config.find_mapping(self.cfg, where) is None:
+                left = config.is_personal(self.cfg, where)
+                return (f"{what} can be logged again. " + (
+                    f"{where} is still covered by another personal rule; `status` lists them." if left else
+                    f"{where} isn't mapped to a project yet: call `map_folder`, or `switch` with a project."))
+        return self.switch(cwd=where, by_person=by_person, resume=True)
+
+    def _save_personal(self, change: Callable, folder: Optional[str], remote: Optional[str]) -> None:
+        self.cfg = config.load(self.home)
+        change(self.cfg, folder, remote)
+        config.save(self.home, self.cfg)
+
+    def _move_on(self, st: dict) -> Reply:
+        """The work on timelog's timer is no longer to be logged: point the timer at what else is in progress, or
+        stop it."""
+        project = st["owned"]["project"]
+        live = [x for x in self._open_sessions(st, live=True) if self._in_project(x, project)]
+        lead = max(live, key=lambda x: x.get("last_prompt") or 0, default=None)
+        where = None
+        if lead is not None:
+            where = self._pinned_where(lead) if lead.get("pin") else config.find_mapping(
+                self.cfg, self._work_folder(lead, project))
+        with self._own_stop():
+            if where is not None and lead.get("pin"):
+                return Reply(self._point_pinned(st, lead, where)[0])
+            if where is not None:
+                return self._point_focus(st, lead, where, take_over=False)
+            if self._hand_over(st):
+                return self._followed(st, follow=False)
+        self._count_stop(st)
+        return Reply(self._stop_owned(st, "the person said not to log it", once=False))
+
+    def _followed(self, st: dict, follow: bool = True) -> Reply:
+        """Say where the timer went after a change nobody pointed it for."""
+        if follow:
+            self._follow(st)
+        owned = st.get("owned") or {}
+        return Reply([f"The timer is now on {owned['label']}."] if owned and not owned.get("pending") else [])
+
+    def _still_running(self) -> List[str]:
+        """A note when a timer runs that timelog didn't stop: the person set it, or it is on other work."""
+        try:
+            status = self.tracker.status()
+        except TrackerError:
+            return []
+        return [f"The timer still runs on {status.label}; that isn't this work."] if status.tracking else []
+
     def tick(self) -> Optional[str]:
-        """Once the work on timelog's timer is done, idle or unattended, hand the timer to another project's work
-        or stop it; else follow the tickets in progress as sessions go idle. Returns the stop reason, if any."""
+        """Once the work on timelog's timer is done, idle or unattended, hand the timer to another project's work or
+        stop it; else follow the tickets in progress as sessions go idle. A timer that should run and doesn't is started
+        again. Returns the stop reason, if any."""
         rules.clear_git_cache()
         reason: Optional[str] = None
 
         def first(st: dict) -> Reply:
             nonlocal reason
             if not st.get("owned"):
+                self._start_wanted(st)
+                self._tell_stopped(st)
                 return Reply()
             due = rules.stop_due(self._work(st, st["owned"]), self.cfg, self.now())[0]
             if due is None:
                 try:
                     # A stop by hand is noticed within a tick, so a stop found only when one is due is timelog's.
                     self._settle(st)
+                except NotRunning:
+                    if st.get("wanted"):
+                        self._open_app(st)
+                    return Reply()
                 except TrackerError:
                     pass
+                self._start_wanted(st)
                 self._repoint(st)
                 return Reply()
             with self._own_stop():
@@ -973,6 +1149,16 @@ class Service:
 
         self._run(first, then)
         return reason
+
+    def next_check(self, tick: float) -> Optional[float]:
+        """Seconds until the watchdog looks again, sooner while an app timelog opened gets ready; None when there is
+        nothing left to watch."""
+        st = self.state.read()
+        if not self._watched(st):
+            return None
+        opened = st.get("opened") or {}
+        opening = st.get("wanted") and not opened.get("failed") and self.now() - opened.get("at", 0) < OPENING_SECONDS
+        return min(tick, OPENING_STEP) if opening else tick
 
     def choose(self, project: str, cwd: Optional[str] = None, by_person: bool = False) -> Optional[str]:
         """Answer, or change the answer to, which project gets the time while several have live work; None when
@@ -1064,6 +1250,7 @@ class Service:
             previous = owned.get("previous")
             owned = previous if previous and live.is_on(previous["project_id"], previous.get("task_id")) else None
         out["started_by_timelog"] = owned["label"] if owned else None
+        out["waiting_for_tracker"] = bool(st.get("wanted"))
         out["hands_off"] = bool(st.get("hands_off"))
         out["paused"] = self._paused(st) and not (live is not None and live.tracking)
         if owned:
@@ -1079,6 +1266,9 @@ class Service:
             {"folder": m["folder"], "project": m["project"], "ticket_prefixes": m.get("ticket_prefixes") or []}
             for m in self.cfg.get("mappings") or []
         ]
+        out["personal"] = [p.get("remote") or p["folder"] for p in self.cfg.get("personal") or []]
+        out["chats_not_logged"] = [self._home_folder(x) for x in (st.get("sessions") or {}).values()
+                                   if x.get("off") and not x.get("ended")]
         out["in_progress"] = {name: tickets for name, tickets in self._in_progress(st).values()}
         if st.get("choice_pending"):
             out["waiting_for_project_choice"] = st["choice_pending"]["projects"]
@@ -1106,18 +1296,8 @@ class Service:
         folder = os.path.abspath(os.path.expanduser(folder or os.getcwd()))
         if isinstance(prefixes, str):
             prefixes = prefixes.split(",")
-        if remote is True:
-            origin = rules.git_remote(folder)
-            if origin is None:
-                raise TrackerError(f"{folder} isn't in a git repo with an `origin` remote, so it has no owner to map. "
-                                   "Map the folder, or name the owner.")
-            remote = origin[0]
-        elif remote:
-            remote = remote.strip().strip("/")
-            parts = remote.split("/")
-            if len(parts) > 2 or not all(parts):
-                raise TrackerError(f"'{remote}' isn't a git owner or owner/repo, such as Initech-Software or "
-                                   "Initech-Software/api.")
+        if remote:
+            remote = self._remote_named(remote, folder)
         with self.state.update() as st:
             p = self._project(st, project)
             task = self._task_named(st, p, default_task) if default_task else None
@@ -1141,6 +1321,22 @@ class Service:
             what = folder
         extra = f", tickets {', '.join(entry['ticket_prefixes'])}" if entry["ticket_prefixes"] else ""
         return f"Mapped {what} to {p.name}{extra}" + (f", default task {task.name}." if task else ".")
+
+    @staticmethod
+    def _remote_named(remote, folder: str) -> str:
+        """The git owner or owner/repo a request names; True means the owner of the folder's repo."""
+        if remote is True:
+            origin = rules.git_remote(folder)
+            if origin is None:
+                raise TrackerError(f"{folder} isn't in a git repo with an `origin` remote, so it has no owner to map. "
+                                   "Map the folder, or name the owner.")
+            return origin[0]
+        remote = remote.strip().strip("/")
+        parts = remote.split("/")
+        if len(parts) > 2 or not all(parts):
+            raise TrackerError(f"'{remote}' isn't a git owner or owner/repo, such as Initech-Software or "
+                               "Initech-Software/api.")
+        return remote
 
     def create_task(self, ticket: str, title: str, project: Optional[str] = None, cwd: Optional[str] = None) -> str:
         """Create '<ticket> <title>' unless it exists; the timer moves to it if the person is on that ticket there."""
@@ -1205,6 +1401,19 @@ class Service:
         }
 
     # Internals
+
+    @staticmethod
+    def _forget_work(s: dict) -> None:
+        """Forget what session s worked on: its project, tickets, pin and changed repos."""
+        s.update(ticket=None, tickets=None, ticket_from=None, pin=None, project=None, worked=None, stash=None)
+
+    def _personal_work(self, s: dict, folder: Optional[str]) -> List[str]:
+        """Ask the agent, once per folder, whether a logged chat has moved to work in a folder marked personal."""
+        told = s.get("personal_told") or []
+        if not folder or folder in told or not config.is_personal(self.cfg, folder):
+            return []
+        s["personal_told"] = (told + [folder])[-20:]
+        return [PERSONAL_WORK.format(folder=folder)]
 
     def _home_folder(self, s: dict) -> str:
         """A session's own folder: where the person last prompted in it, which an agent's `cd` doesn't change."""
@@ -1319,7 +1528,7 @@ class Service:
     def _ask_to_map(self, st: dict, folder: Optional[str]) -> List[str]:
         """Ask the agent, once per folder, to get an unmapped folder mapped."""
         asked = st.get("unmapped_asked") or []
-        if not folder or folder in asked:
+        if not folder or folder in asked or config.is_personal(self.cfg, folder):
             return []
         st["unmapped_asked"] = (asked + [folder])[-200:]
         return [UNMAPPED_AGENT.format(folder=folder, tracker=self._title())]
@@ -1327,14 +1536,24 @@ class Service:
     def _minutes(self, key: str) -> float:
         return float(self.cfg[key]) * 60
 
-    def _agent_refusal(self, st: dict, where: str, doing: str) -> Optional[str]:
-        """Why an agent may not change the timer now: the person hasn't prompted in its folder lately, or their
-        last prompt was in another folder whose work the timer is on."""
-        sessions = st.get("sessions") or {}
-        here = sessions.get(self._prompted_in(st, where) or "")
-        if here is None or self.now() - here["last_prompt"] > self._minutes("unattended_minutes"):
+    def _unattended(self, s: Optional[dict], doing: str) -> Optional[str]:
+        """Why an agent may not act for session s: the person hasn't prompted there lately."""
+        if s is None or self.now() - (s.get("last_prompt") or 0) > self._minutes("unattended_minutes"):
             return (f"Not {doing}: the person hasn't prompted in this folder in the last "
                     f"{self.cfg['unattended_minutes']} minutes, so timelog won't change the timer for this agent.")
+        return None
+
+    def _agent_refusal(self, st: dict, where: str, doing: str, asked: bool = False) -> Optional[str]:
+        """Why an agent may not change the timer now: the person hasn't prompted in its folder lately, said not to
+        log its work (unless they asked for this change), or prompted last in another folder whose work the timer is
+        on."""
+        sessions = st.get("sessions") or {}
+        here = sessions.get(self._prompted_in(st, where) or "")
+        refusal = self._unattended(here, doing)
+        if refusal:
+            return refusal
+        if not asked and self._not_logged(here):
+            return NOT_LOGGED.format(doing=doing)
         focus = sessions.get(st.get("focus") or "")
         owned = st.get("owned") or {}
         if (focus is not None and self._home_folder(focus) != self._area(where)
@@ -1343,9 +1562,16 @@ class Service:
                     "folder's work.")
         return None
 
+    def _not_logged(self, s: dict) -> bool:
+        """Whether the person said not to log session s, or marked its folder personal and gave it no project since."""
+        return bool(s.get("off")) or (self._project_of(s) is None
+                                      and config.is_personal(self.cfg, self._home_folder(s)))
+
     def _prompted_in(self, st: dict, where: str) -> Optional[str]:
         """The session in where's folder that the person prompted last, an open one before any closed one. An agent
         can't say which session it is, so that one speaks for it."""
+        if self._caller in (st.get("sessions") or {}):
+            return self._caller
         area = self._area(where)
         found = [(not x.get("ended"), x["last_prompt"], k) for k, x in (st.get("sessions") or {}).items()
                  if x.get("last_prompt") and self._home_folder(x) == area]
@@ -1353,7 +1579,7 @@ class Service:
 
     def _acting_session(self, st: dict, where: str, by_person: bool) -> Optional[str]:
         """The session a switch acts for: the one the person typed in last, or an agent's own folder's."""
-        return st.get("focus") if by_person else self._prompted_in(st, where)
+        return (self._caller or st.get("focus")) if by_person else self._prompted_in(st, where)
 
     def _project_of(self, s: dict) -> Optional[str]:
         """The project a session works in: its pin's, else the one its prompts put it in, else its folder's."""
@@ -1367,6 +1593,8 @@ class Service:
         """The projects session s has live work in: a pinned session its pin's; else those its agent changed files
         in within idle_minutes, or the one it works in when there are none. With with_current, the one it works in
         counts either way, until the person's next prompt decides."""
+        if s.get("off"):
+            return []
         project = self._project_of(s)
         if s.get("pin"):
             return [project] if project else []
@@ -1420,6 +1648,8 @@ class Service:
 
     def _error(self, st: dict, e: TrackerError, once: bool, seen: bool = True) -> List[str]:
         self.log.add("error", message=str(e))
+        if isinstance(e, Unreachable):
+            self._unreached = e
         if not seen:
             return []
         message = f"timelog: {e}"
@@ -1467,7 +1697,7 @@ class Service:
     def _settle(self, st: dict) -> TimerStatus:
         """Read the timer and record what changed by hand: a stop ends hands-off, counts as a stop and pauses
         timelog; a start ends the pause, and timelog leaves the person's timer alone."""
-        status = self.tracker.status()
+        status = self._status(st)
         self._reconcile(st, status)
         if st.get("hands_off") and not status.tracking:
             st.pop("hands_off")
@@ -1476,6 +1706,162 @@ class Service:
         if status.tracking and st.pop("paused", None) and not st.get("owned"):
             st["hands_off"] = True
         return status
+
+    def _status(self, st: dict) -> TimerStatus:
+        """The live timer, noting when the tracker's app is found closed."""
+        try:
+            status = self.tracker.status()
+        except NotRunning:
+            self._app_closed(st)
+            raise
+        if st.get("opened"):
+            st["opened"]["ready"] = True
+        return status
+
+    def _app_closed(self, st: dict) -> None:
+        """The tracker's app is closed, so no timer runs. That isn't the person's stop: timelog's timer is wanted
+        again, unless it was due to stop."""
+        st.pop("hands_off", None)
+        owned = st.pop("owned", None)
+        if not owned:
+            return
+        tickets = owned.get("tickets") or []
+        self._left(st, owned.pop("previous", None), tickets, until=owned["since"])
+        if not owned.pop("pending", None):
+            self._left(st, owned, tickets)
+            self.log.add("release", label=owned["label"], reason=f"{self._title()} was closed")
+        if not (self._stopping or owned.get("stop_failed")):
+            st["wanted"] = {"timer": owned, "since": self.now()}
+
+    def _open_app(self, st: dict) -> List[str]:
+        """Open the tracker's closed app; what to tell the person. If it was closed again soon after timelog opened
+        it, that is the person's stop."""
+        opened = st.get("opened") or {}
+        if self.now() - opened.get("at", 0) < REOPEN_SECONDS:
+            if opened.get("ready"):
+                self._count_stop(st)
+                self._pause(st, CLOSED_AGAIN)
+            return []
+        # Saved first, so a hook killed here doesn't open it over and over.
+        st["opened"] = {"at": self.now()}
+        self.state.flush(st)
+        try:
+            st["opened"]["front"] = self.tracker.open()
+        except TrackerError as e:
+            st["opened"]["failed"] = True
+            return self._once(st, f"open:{e}", f"timelog: no time is logged. {e}")
+        self.log.add("open", tracker=self._title())
+        return [f"timelog: {self._title()} was closed, so timelog is opening it. The timer starts once it's ready."]
+
+    def _open_for_switch(self, where: str, by_person: bool, resume: bool) -> None:
+        """Open the closed app and wait until it answers, for a switch that may start the timer."""
+        st = self.state.read()
+        if not by_person and (self._agent_refusal(st, where, "switching", asked=resume)
+                              or (self._paused(st) and not resume)):
+            return
+        try:
+            self.tracker.status()
+            return
+        except NotRunning:
+            pass
+        except TrackerError:
+            return
+        with self.state.update() as st:
+            self._app_closed(st)
+            if by_person or resume:
+                st.pop("opened", None)  # they want the timer now, however recently they closed the app
+            self._open_app(st)
+            if st["opened"].get("failed") or (self._paused(st) and not (by_person or resume)):
+                return
+        for _ in range(OPENING_SECONDS // (2 * OPENING_STEP)):
+            time.sleep(OPENING_STEP)
+            try:
+                self.tracker.status()
+                return
+            except TrackerError:
+                pass
+
+    def _wanted_project(self, st: dict) -> Optional[str]:
+        """The project of the timer that waits for the tracker's app, if any."""
+        wanted = st.get("wanted") or {}
+        s = (st.get("sessions") or {}).get(wanted.get("session") or "")
+        return (wanted.get("timer") or {}).get("project") or (self._project_of(s) if s else None)
+
+    def _start_wanted(self, st: dict) -> None:
+        """Start the timer that a closed or silent tracker app kept from running, while its work goes on. A timer
+        the person started meanwhile wins."""
+        wanted = st.get("wanted")
+        if not wanted:
+            return
+        project = self._wanted_project(st)
+        timer = wanted.get("timer")
+        s = (st.get("sessions") or {}).get(wanted.get("session") or "") or {}
+        work = self._work(st, dict(timer or {}, project=project, since=wanted["since"]))
+        if (self._paused(st) or st.get("owned") or st.get("hands_off")
+                or all(x.get("ended") for x in self._sessions_in(st, project))
+                or rules.stop_due(work, self.cfg, self.now())[0]):
+            st.pop("wanted")
+            return
+        self._unreached, self._quiet = None, True
+        try:
+            if timer:
+                target = Target(timer["project_id"], timer.get("task_id"), timer["label"])
+                _, on = self._point_at(st, Mapping("", project), None, target=target, tickets=timer.get("tickets"),
+                                       key=timer.get("key"))
+                if on is not None and not st.get("owned"):
+                    # The app picked its timer up again by itself.
+                    st["owned"] = dict(timer, since=self.now())
+                    self.log.add("start", label=on.label, project_id=on.project_id, task_id=on.task_id)
+            else:
+                where = self._pinned_where(s) if s.get("pin") else config.find_mapping(self.cfg, self._work_folder(s))
+                if where is None:
+                    st.pop("wanted")
+                elif s.get("pin"):
+                    self._point_pinned(st, s, where)
+                else:
+                    self._point_focus(st, s, where, take_over=False)
+        finally:
+            self._quiet = False
+        owned = st.get("owned") or {}
+        if owned and not owned.get("pending"):
+            st.pop("wanted", None)
+            if timer:
+                self._tell(f"{self._title()} was closed, so timelog opened it and restarted the timer on "
+                           f"{owned['label']}.")
+            return
+        if isinstance(self._unreached, NotRunning):
+            self._open_app(st)
+        if st.get("wanted") and not wanted.get("told") and self.now() - wanted["since"] >= OPENING_SECONDS:
+            wanted["told"] = True
+            self._tell(f"No time is being logged for {project}: {self._title()} isn't ready. Check that it's open and "
+                       "signed in; the timer then starts by itself.")
+
+    def _tell_stopped(self, st: dict) -> None:
+        """Tell the person, once, that the timer has been off for check_minutes while their agents work on."""
+        paused = st.get("paused") or {}
+        if not self._stop_untold(st) or self.now() - paused["at"] < self._minutes("check_minutes"):
+            return
+        project = next((p for x in self._open_sessions(st, live=True) if (x.get("last_activity") or 0) > paused["at"]
+                        for p in self._projects_of(x)), None)
+        if project is not None:
+            paused["known"] = True
+            self._tell(f"No time is being logged for {project}: the timer was stopped, and the work goes on. Ask the "
+                       "agent to start the timer if you want it back.")
+
+    def _stop_untold(self, st: dict) -> bool:
+        """Whether work goes on after a stop the person may not know of: timelog found it, and no chat said so."""
+        paused = st.get("paused") or {}
+        return bool(paused.get("at")) and self._paused(st) and not paused.get("known") and not paused.get("told") and any(
+            self._projects_of(x) for x in self._open_sessions(st, live=True))
+
+    def _watched(self, st: dict) -> bool:
+        """Whether the watchdog has something to watch."""
+        return bool(st.get("owned") or st.get("wanted")) or self._stop_untold(st)
+
+    def _tell(self, text: str) -> None:
+        self.log.add("notice", message=text)
+        if self.notify is not None and self.cfg.get("notify"):
+            self.notify(text)
 
     @contextmanager
     def _own_stop(self) -> Iterator[None]:
@@ -1487,9 +1873,11 @@ class Service:
         finally:
             self._stopping = False
 
-    def _pause(self, st: dict) -> None:
-        """The person stopped the timer: prompts don't start it again today until they do."""
-        st["paused"] = {"day": self._day()}
+    def _pause(self, st: dict, why: str = STOPPED, known: bool = False) -> None:
+        """The person stopped the timer: prompts don't start it again today until they do. known when they asked
+        timelog for it, rather than timelog finding it stopped."""
+        st.pop("wanted", None)
+        st["paused"] = {"day": self._day(), "at": self.now(), "why": why, "known": known}
 
     def _paused(self, st: dict) -> bool:
         """Whether the person stopped the timer today; a stop on an earlier day no longer holds it."""
@@ -1508,7 +1896,8 @@ class Service:
         if key in told:
             return Reply()
         paused["told"] = told + [key]
-        return Reply([PAUSED.format(tracker=self._title())], [PAUSED_AGENT])
+        why = (paused.get("why") or STOPPED).format(tracker=self._title())
+        return Reply([PAUSED.format(tracker=self._title(), why=why)], [PAUSED_AGENT])
 
     def _point_at(self, st: dict, mapping: Mapping, ticket: Optional[str], task_ref: Optional[str] = None,
                   errors_once: bool = False, take_over: bool = False, must_own: bool = False,
@@ -1561,10 +1950,12 @@ class Service:
             self.state.flush(st)
             self.spawn_watchdog()
             self.tracker.start(target)
+            self.tracker.give_back((st.get("opened") or {}).pop("front", None))
         except TrackerError as e:
             # A failed start may still have taken effect (a timeout); the next status check settles it.
             return self._error(st, e, errors_once), None
         st["owned"].pop("pending")
+        st.pop("wanted", None)
         self._left(st, st["owned"].pop("previous"), covered)
         self.log.add("start", label=target.label, project_id=target.project_id, task_id=target.task_id,
                      ticket=ticket, tickets=covered or None, previous=status.label if status.tracking else None)
@@ -1596,8 +1987,12 @@ class Service:
         if not st.get("owned"):
             return []
         try:
+            label = st["owned"]["label"]
             with self._own_stop():
-                self._reconcile(st, self.tracker.status())
+                try:
+                    self._reconcile(st, self._status(st))
+                except NotRunning:
+                    return [f"{self._title()} is closed, so {label} had already stopped."]
             owned = st.get("owned")
             if not owned:
                 return []

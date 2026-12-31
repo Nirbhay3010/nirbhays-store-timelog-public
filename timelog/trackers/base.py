@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from ..model import Project, Target, Task, TimerStatus
 
@@ -13,6 +13,14 @@ class TrackerError(Exception):
 
 class Unsupported(TrackerError):
     pass
+
+
+class Unreachable(TrackerError):
+    """The tracker's app didn't answer or isn't ready, so the same call may work in a while."""
+
+
+class NotRunning(Unreachable):
+    """The tracker's app is closed, so its timer isn't running either."""
 
 
 class Tracker(ABC):
@@ -40,6 +48,14 @@ class Tracker(ABC):
 
     @abstractmethod
     def tasks(self, project_id: str) -> List[Task]: ...
+
+    def open(self) -> Optional[str]:
+        """Open the closed app in the background without waiting for it; returns the app that was in front, for
+        give_back()."""
+        raise Unsupported(f"Open {self.title} to track time.")
+
+    def give_back(self, front: Optional[str]) -> None:
+        """Put the app open() found in front back there, if the tracker's app has taken its place."""
 
     def can_create_tasks(self) -> bool:
         return False
