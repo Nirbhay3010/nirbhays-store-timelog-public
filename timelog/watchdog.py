@@ -29,7 +29,7 @@ def _held(lock_path: Path) -> bool:
 
 
 def ensure_running(home: Path) -> None:
-    """Start the background idle check unless one is already running."""
+    """Start the background check unless one is already running."""
     if os.environ.get("TIMELOG_NO_WATCHDOG") or _held(home / "watchdog.lock"):
         return
     # Absolute, because the watchdog runs from another folder.
@@ -48,14 +48,15 @@ def ensure_running(home: Path) -> None:
 
 
 def run(home: Path, tick_seconds: Optional[float] = None, make_service: Optional[Callable] = None) -> int:
-    """Check for idleness every tick until no timelog-started timer is left; one instance per home.
+    """Check the timer every tick until there is no timer or stop left to watch; one instance per home.
 
     A timer it can't stop stays owned, so it is retried here, then by the next watchdog an agent event starts.
     """
+    from . import notify
     from .service import Service
 
     tick = tick_seconds if tick_seconds is not None else float(os.environ.get("TIMELOG_TICK_SECONDS", "60"))
-    make_service = make_service or (lambda: Service(home))
+    make_service = make_service or (lambda: Service(home, notify=notify.send))
     home.mkdir(parents=True, exist_ok=True)
     lock = open(home / "watchdog.lock", "a")
     try:
@@ -75,11 +76,12 @@ def run(home: Path, tick_seconds: Optional[float] = None, make_service: Optional
             except Exception as e:
                 ActionLog(home).add("error", message=f"watchdog: {type(e).__name__}: {e}")
                 reason = "error"
-            if not svc.owns():
+            wait = svc.next_check(tick)
+            if wait is None:
                 return 0
             failed = failed + 1 if reason else 0
             if failed >= MAX_FAILED_STOPS + MAX_SLOW_TRIES:
                 return 0
-            time.sleep(tick if failed < MAX_FAILED_STOPS else max(tick, SLOW_TICK))
+            time.sleep(wait if failed < MAX_FAILED_STOPS else max(tick, SLOW_TICK))
     finally:
         lock.close()

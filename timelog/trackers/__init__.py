@@ -3,14 +3,14 @@ from __future__ import annotations
 import importlib
 from pathlib import Path
 
-from .base import Tracker, TrackerError, Unsupported
+from .base import NotRunning, Tracker, TrackerError, Unreachable, Unsupported
 
 REGISTRY = {
     "hubstaff": "timelog.trackers.hubstaff:HubstaffTracker",
     "fake": "timelog.trackers.fake:FakeTracker",
 }
 
-__all__ = ["REGISTRY", "Tracker", "TrackerError", "Unsupported", "build_tracker"]
+__all__ = ["REGISTRY", "NotRunning", "Tracker", "TrackerError", "Unreachable", "Unsupported", "build_tracker"]
 
 
 def build_tracker(cfg: dict, home: Path) -> Tracker:

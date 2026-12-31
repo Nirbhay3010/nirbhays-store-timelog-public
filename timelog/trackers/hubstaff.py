@@ -2,19 +2,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
 from ..model import Project, Target, Task, TimerStatus
-from .base import Tracker, TrackerError, Unsupported
+from .base import NotRunning, Tracker, TrackerError, Unreachable, Unsupported
 from .focus import FocusKeeper
 from .hubstaff_api import HubstaffApi
 
 DEFAULT_CLI = "/Applications/Hubstaff.app/Contents/MacOS/HubstaffCLI"
 BUNDLE_ID = "com.netsoft.Hubstaff"
 APP_TRIES = 3
+_CLOSED = re.compile(r"application (is )?not running", re.I)
+_BUNDLE = re.compile(r"^(.+\.app)/Contents/MacOS/[^/]+$")
 
 
 class HubstaffTracker(Tracker):
@@ -25,19 +28,22 @@ class HubstaffTracker(Tracker):
     secret_prompt = "Hubstaff personal access token"
 
     def __init__(self, cli: str = DEFAULT_CLI, organization: Optional[str] = None, api: Optional[HubstaffApi] = None,
-                 timeout: float = 5, sleep: Callable[[float], None] = time.sleep, focus: Optional[FocusKeeper] = None):
+                 timeout: float = 5, sleep: Callable[[float], None] = time.sleep, focus: Optional[FocusKeeper] = None,
+                 opens: bool = True):
         self.cli = cli
         self.organization = str(organization) if organization else None
         self.api = api
         self.timeout = timeout
         self.sleep = sleep
         self.focus = focus
+        self.opens = opens
 
     @classmethod
     def from_config(cls, options: dict, home: Path) -> "HubstaffTracker":
         cli = options.get("cli") or os.environ.get("HUBSTAFF_CLI") or DEFAULT_CLI
         focus = FocusKeeper(BUNDLE_ID) if options.get("keep_focus", True) else None
-        return cls(cli=cli, organization=options.get("organization"), api=HubstaffApi(home), focus=focus)
+        return cls(cli=cli, organization=options.get("organization"), api=HubstaffApi(home), focus=focus,
+                   opens=options.get("open", True))
 
     def _send(self, *args: str) -> dict:
         try:
@@ -45,11 +51,15 @@ class HubstaffTracker(Tracker):
         except FileNotFoundError:
             raise TrackerError(f"Hubstaff CLI not found at {self.cli}. Is the Hubstaff desktop app installed?") from None
         except subprocess.TimeoutExpired:
-            raise TrackerError(f"Hubstaff app did not answer `{args[0]}` within {self.timeout:.0f} s") from None
+            raise Unreachable(f"Hubstaff app did not answer `{args[0]}` within {self.timeout:.0f} s") from None
         if proc.returncode != 0:
             lines = [l for l in (proc.stderr + proc.stdout).splitlines() if l.strip() and not l.startswith("objc[")]
             detail = lines[-1] if lines else f"exit {proc.returncode}"
-            raise TrackerError(f"Hubstaff `{args[0]}` failed: {detail}. Is the app running and signed in?")
+            if _CLOSED.search(detail):
+                raise NotRunning("Hubstaff is not running.")
+            # A failing `status` means the app isn't usable yet; another command may fail for its own reasons.
+            kind = Unreachable if args[0] == "status" else TrackerError
+            raise kind(f"Hubstaff `{args[0]}` failed: {detail}. Is the app running and signed in?")
         out = proc.stdout.strip()
         if not out:
             return {}
@@ -64,7 +74,7 @@ class HubstaffTracker(Tracker):
     def status(self) -> TimerStatus:
         d = self._send("status")
         if not isinstance(d.get("tracking"), bool):
-            raise TrackerError("Hubstaff `status` did not say whether the timer is running. Is the app signed in?")
+            raise Unreachable("Hubstaff `status` did not say whether the timer is running. Is the app signed in?")
         project = d.get("active_project") or {}
         task = d.get("active_task") or {}
         return TimerStatus(
@@ -87,6 +97,24 @@ class HubstaffTracker(Tracker):
 
     def stop(self) -> None:
         self._send("stop")
+
+    def open(self) -> Optional[str]:
+        if not self.opens:
+            raise Unsupported("Open Hubstaff to track time (`trackers.hubstaff.open` is off, so timelog doesn't).")
+        front = self.focus.front() if self.focus else None
+        app = _BUNDLE.match(self.cli)
+        # The app must outlive this process, so macOS starts it; elsewhere its CLI does, in a session of its own.
+        command = ["open", "-g", app.group(1)] if app else [self.cli, "--autostart", "send", "status"]
+        try:
+            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as e:
+            raise TrackerError(f"Couldn't open Hubstaff ({e.strerror}). Open it to track time.") from None
+        return front
+
+    def give_back(self, front: Optional[str]) -> None:
+        if self.focus:
+            self.focus.give_back(front)
 
     def projects(self) -> List[Project]:
         org = (self.organization or "").lower()

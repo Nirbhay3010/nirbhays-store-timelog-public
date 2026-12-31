@@ -68,6 +68,7 @@ class HomeCase(unittest.TestCase):
     def write_config(self, **overrides) -> dict:
         cfg = {
             "tracker": "fake",
+            "notify": False,  # a detached watchdog would show real notifications
             "trackers": {
                 "fake": {
                     "path": str(self.home / "fake_tracker.json"),

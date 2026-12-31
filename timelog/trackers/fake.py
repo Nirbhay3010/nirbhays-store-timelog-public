@@ -5,7 +5,7 @@ from typing import List, Optional
 
 from ..files import read_json, write_json
 from ..model import Project, Target, Task, TimerStatus
-from .base import Tracker, TrackerError, Unsupported
+from .base import NotRunning, Tracker, TrackerError, Unsupported
 
 
 class FakeTracker(Tracker):
@@ -31,7 +31,10 @@ class FakeTracker(Tracker):
         return cls(**options)
 
     def _load(self) -> dict:
-        return read_json(self.path, {})
+        data = read_json(self.path, {})
+        if data.get("closed"):
+            raise NotRunning(f"{self.title} is not running.")
+        return data
 
     def _save(self, data: dict, call: list) -> None:
         data["calls"].append(call)
@@ -57,6 +60,11 @@ class FakeTracker(Tracker):
         data = self._load()
         data["timer"] = {"tracking": False}
         self._save(data, ["stop"])
+
+    def open(self) -> Optional[str]:
+        data = read_json(self.path, {})
+        self._save(dict(data, closed=False), ["open"])
+        return None
 
     def projects(self) -> List[Project]:
         return [Project(str(p["id"]), p["name"], bool(p.get("requires_task"))) for p in self._load()["projects"]]

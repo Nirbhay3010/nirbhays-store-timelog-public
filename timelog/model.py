@@ -22,6 +22,7 @@ class Event:
     waiting: bool = False  # the agent waits for the person: its turn ended, or its session just opened
     automated: bool = False  # sent by a script rather than a session the person types in
     touched: Tuple[str, ...] = ()  # what the agent changed: files it edited, folders it ran git writes in
+    asking: bool = False  # the agent is about to call timelog's set_logging, so that call is for this session
     scheduled: str = ""  # rules.prompt_key of a prompt the agent scheduled for Claude Code to send later
 
     @property
@@ -102,3 +103,4 @@ class Mapping:
     project: str
     ticket_prefixes: Tuple[str, ...] = ()
     default_task: Optional[str] = None
+    personal: bool = False  # never tracked, and timelog doesn't ask about it
